@@ -1,0 +1,224 @@
+
+---
+title: "MovieLens Project — HarvardX Data Science Capstone"
+author: "Ashley Humphrey"
+date: "2025-12-02"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(caret)
+```
+
+# Introduction
+
+The goal of this project is to build and evaluate a movie recommendation algorithm using the MovieLens dataset.  
+The primary objective is to predict movie ratings using the **edx** training set and evaluate the final model on the **final_holdout_test** set.
+
+I implemented the following models:
+
+- Naive mean model  
+- Movie effect model  
+- Movie + user effect model  
+- Regularized movie + user model  
+
+The final RMSE is computed only once using the final holdout test set.
+
+# Data Preparation
+
+```{r load-data}
+dl <- "ml-1m.zip"
+
+if(!file.exists(dl)){
+  download.file("https://files.grouplens.org/datasets/movielens/ml-1m.zip", dl)
+}
+
+if(!dir.exists("ml-1m")){
+  unzip(dl)
+}
+
+ratings <- readLines("ml-1m/ratings.dat") %>%
+  str_split(fixed("::"), simplify = TRUE) %>%
+  as.data.frame(stringsAsFactors = FALSE)
+
+colnames(ratings) <- c("userId", "movieId", "rating", "timestamp")
+
+ratings <- ratings %>%
+  mutate(
+    userId = as.integer(userId),
+    movieId = as.integer(movieId),
+    rating = as.numeric(rating),
+    timestamp = as.integer(timestamp)
+  )
+
+movies <- readLines("ml-1m/movies.dat") %>%
+  str_split(fixed("::"), simplify = TRUE) %>%
+  as.data.frame(stringsAsFactors = FALSE)
+
+colnames(movies) <- c("movieId", "title", "genres")
+movies <- movies %>% mutate(movieId = as.integer(movieId))
+
+movielens <- left_join(ratings, movies, by = "movieId")
+
+set.seed(1, sample.kind="Rounding")
+test_index <- createDataPartition(movielens$rating, p = 0.1, list = FALSE)
+
+edx <- movielens[-test_index,]
+temp <- movielens[test_index,]
+
+final_holdout_test <- temp %>%
+  semi_join(edx, by = "movieId") %>%
+  semi_join(edx, by = "userId")
+
+removed <- anti_join(temp, final_holdout_test)
+edx <- rbind(edx, removed)
+```
+
+# Create Validation Set
+
+```{r validation-set}
+set.seed(1, sample.kind="Rounding")
+test_index <- createDataPartition(edx$rating, p = 0.2, list = FALSE)
+
+train_set <- edx[-test_index,]
+temp <- edx[test_index,]
+
+validation_set <- temp %>%
+  semi_join(train_set, by = "movieId") %>%
+  semi_join(train_set, by = "userId")
+
+removed <- anti_join(temp, validation_set)
+train_set <- rbind(train_set, removed)
+```
+
+# RMSE Function
+
+```{r rmse-func}
+RMSE <- function(true_ratings, predicted_ratings){
+  sqrt(mean((true_ratings - predicted_ratings)^2))
+}
+```
+
+# Model 1 — Naive Mean Model
+
+```{r model1}
+mu <- mean(train_set$rating)
+model_1_rmse <- RMSE(validation_set$rating, mu)
+model_1_rmse
+```
+
+# Model 2 — Movie Effect
+
+```{r model2}
+movie_avgs <- train_set %>%
+  group_by(movieId) %>%
+  summarize(b_i = mean(rating - mu))
+
+predicted_ratings <- validation_set %>%
+  left_join(movie_avgs, by = "movieId") %>%
+  mutate(pred = mu + b_i) %>%
+  pull(pred)
+
+model_2_rmse <- RMSE(validation_set$rating, predicted_ratings)
+model_2_rmse
+```
+
+# Model 3 — Movie + User Effect
+
+```{r model3}
+user_avgs <- train_set %>%
+  left_join(movie_avgs, by = "movieId") %>%
+  group_by(userId) %>%
+  summarize(b_u = mean(rating - mu - b_i))
+
+predicted_ratings <- validation_set %>%
+  left_join(movie_avgs, by = "movieId") %>%
+  left_join(user_avgs, by = "userId") %>%
+  mutate(pred = mu + b_i + b_u) %>%
+  pull(pred)
+
+model_3_rmse <- RMSE(validation_set$rating, predicted_ratings)
+model_3_rmse
+```
+
+# Model 4 — Regularized Movie + User Effect
+
+```{r model4}
+lambda <- 5
+
+b_i <- train_set %>%
+  group_by(movieId) %>%
+  summarize(b_i = sum(rating - mu) / (n() + lambda))
+
+b_u <- train_set %>%
+  left_join(b_i, by = "movieId") %>%
+  group_by(userId) %>%
+  summarize(b_u = sum(rating - mu - b_i) / (n() + lambda))
+
+predicted_ratings <- validation_set %>%
+  left_join(b_i, by = "movieId") %>%
+  left_join(b_u, by = "userId") %>%
+  mutate(pred = mu + b_i + b_u) %>%
+  pull(pred)
+
+model_4_rmse <- RMSE(validation_set$rating, predicted_ratings)
+model_4_rmse
+```
+
+# RMSE Comparison Table
+
+```{r rmse-table}
+rmse_results <- data.frame(
+  Method = c("Average", "Movie Effect", "Movie + User", "Regularized"),
+  RMSE = c(model_1_rmse, model_2_rmse, model_3_rmse, model_4_rmse)
+)
+
+rmse_results
+```
+
+# Final Model on Full edx
+
+```{r final-model}
+mu_final <- mean(edx$rating)
+
+b_i_final <- edx %>%
+  group_by(movieId) %>%
+  summarize(b_i = sum(rating - mu_final) / (n() + lambda))
+
+b_u_final <- edx %>%
+  left_join(b_i_final, by = "movieId") %>%
+  group_by(userId) %>%
+  summarize(b_u = sum(rating - mu_final - b_i) / (n() + lambda))
+
+final_predictions <- final_holdout_test %>%
+  left_join(b_i_final, by = "movieId") %>%
+  left_join(b_u_final, by = "userId") %>%
+  mutate(
+    b_i = ifelse(is.na(b_i), 0, b_i),
+    b_u = ifelse(is.na(b_u), 0, b_u),
+    pred = mu_final + b_i + b_u
+  ) %>%
+  pull(pred)
+
+final_rmse <- RMSE(final_holdout_test$rating, final_predictions)
+final_rmse
+```
+
+# Conclusion
+
+```{r conclusion}
+rmse_results <- bind_rows(
+  rmse_results,
+  data.frame(Method = "Final Holdout", RMSE = final_rmse)
+)
+
+rmse_results
+```
+
+# Session Info
+
+```{r session}
+sessionInfo()
+```
